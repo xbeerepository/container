@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Runs the application of a Dockerfile on this machine, in one container.
+#   xbee-container build <folder>   builds its Dockerfile, when the image of the machine is made
+#   xbee-container start --port <port> [--local] [--volume <folder>:<path>]... [--env <NAME>]...
+#       --port    port the application listens on in the container, also given as PORT
+#       --local   answer on this machine only, for a proxy; its port is given by "port"
+#       --volume  folder of this machine, seen as <path> by the application
+#       --env     variable of this command given to the application, for secrets
+#   xbee-container resume           same container as the last start, after a restart of the machine
+#   xbee-container port             port of the application on this machine
+#   xbee-container check [<path>]   fails when the application does not answer, or answers with a 5xx error
+#   xbee-container stop
+#   xbee-container logs [<podman logs options>]
+set -euo pipefail
+
+name=app
+image=localhost/xbee-app:latest
+archive=/opt/xbee-container/image.tar.gz
+state=/var/lib/xbee-container
+
+fail() { echo "xbee-container: $*" >&2; exit 1; }
+
+as_root() {
+  [[ $EUID -eq 0 ]] && return
+  local names="" previous=""
+  for arg in "$@"; do
+    [[ "$previous" != --env ]] || names+="${names:+,}$arg"
+    previous="$arg"
+  done
+  exec sudo ${names:+"--preserve-env=$names"} "$0" "$@"
+}
+
+build() {
+  local context="$1" work=/var/tmp driver=overlay
+  [[ -f "$context/Dockerfile" ]] || fail "$context has no Dockerfile"
+  # Given by XBee when this runs in a container, whose own files cannot hold
+  # the overlay storage: vfs works everywhere, but copies each layer in full.
+  [[ -d /xbee/scratch ]] && work=/xbee/scratch
+  [[ "$(stat -f -c %T "$work")" != overlayfs ]] || driver=vfs
+  work+=/xbee-container
+  local storage=(--storage-driver "$driver" --root "$work/storage" --runroot "$work/run")
+  mkdir -p "$work/tmp" "$(dirname "$archive")" /etc/containers/registries.conf.d
+  # As with Docker, a name without registry comes from Docker Hub.
+  echo 'unqualified-search-registries = ["docker.io"]' > /etc/containers/registries.conf.d/xbee.conf
+  export TMPDIR="$work/tmp"
+  podman "${storage[@]}" build --network host --tag "$image" "$context"
+  podman "${storage[@]}" save --format oci-archive "$image" | gzip -1 > "$archive"
+  rm -rf "$work"
+}
+
+running() { [[ "$(podman container inspect --format '{{.State.Running}}' "$name" 2>/dev/null)" == true ]]; }
+
+# The kernel of the XBee microVMs has neither virtual networks nor bpf.
+has_network() {
+  ip link add xbee-probe0 type veth peer name xbee-probe1 2>/dev/null || return 1
+  ip link delete xbee-probe0
+}
+has_bpf() {
+  local config
+  config="/boot/config-$(uname -r)"
+  [[ -f "$config" ]] && grep -q '^CONFIG_CGROUP_BPF=y' "$config"
+}
+
+start() {
+  local port="" address="" volumes=() names=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --local) address=127.0.0.1; shift; continue ;;
+      --port | --volume | --env) [[ $# -ge 2 ]] || fail "$1 needs a value" ;;
+      *) fail "unknown option: $1" ;;
+    esac
+    case "$1" in
+      --port) port="$2" ;;
+      --volume) volumes+=("$2") ;;
+      --env) names+=("$2") ;;
+    esac
+    shift 2
+  done
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || fail "invalid or missing --port: '$port'"
+
+  if [[ -f "$archive" ]]; then
+    podman load --quiet --input "$archive"
+    rm "$archive"
+  fi
+
+  local options=(--env "PORT=$port") variable
+  for variable in "${names[@]}"; do
+    [[ "$variable" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid variable name: '$variable'"
+    [[ -n "${!variable+set}" ]] || fail "variable $variable is not set"
+    options+=(--env "$variable") # the value does not appear in the processes
+  done
+
+  local published="$port"
+  if has_network; then
+    # A proxy needs the ports 80 and 443 of the machine.
+    [[ -z "$address" || "$port" -ge 1024 ]] || published=$((port + 8000))
+    options+=(--publish "${address:+$address:}$published:$port" --sysctl net.ipv4.ip_unprivileged_port_start=0)
+  else
+    [[ -z "$address" || ("$port" -ne 80 && "$port" -ne 443) ]] ||
+      fail "on this machine the application shares the ports of the proxy: it cannot listen on $port"
+    options+=(--network host)
+  fi
+  has_bpf || options+=(--cgroups disabled)
+
+  # Unchanged and running: do not interrupt it. The values are only kept as a hash.
+  local wanted
+  wanted="$({
+    podman image inspect --format '{{.Id}}' "$image"
+    printf '%s\0' "${options[@]}" "${volumes[@]}"
+    for variable in "${names[@]}"; do printf '%s\0' "${!variable}"; done
+  } | sha256sum | cut -d' ' -f1)"
+  if running && [[ "$(podman container inspect --format '{{index .Config.Labels "xbee.start"}}' "$name")" == "$wanted" ]]; then
+    return
+  fi
+
+  stop
+  podman rm --force --volumes "$name" >/dev/null 2>&1 || true
+  # Podman fills an empty volume with the files and the owner of the image. The
+  # volume only points to the folder: removing it does not touch the data.
+  local index=0 volume folder
+  for volume in "${volumes[@]}"; do
+    [[ "$volume" == /*:/* ]] || fail "invalid volume: '$volume'"
+    folder="$(realpath -e "${volume%%:*}")" || fail "folder ${volume%%:*} does not exist"
+    podman volume rm --force "xbee-$index" >/dev/null 2>&1 || true
+    podman volume create --opt type=none --opt o=bind --opt device="$folder" "xbee-$index" >/dev/null
+    options+=(--volume "xbee-$index:${volume#*:}")
+    index=$((index + 1))
+  done
+  mkdir -p "$state"
+  echo "$published" > "$state/port"
+  podman run --detach --name "$name" --label "xbee.start=$wanted" --restart always \
+    --log-driver journald "${options[@]}" "$image" >/dev/null
+}
+
+# The variables of the last start are kept in the container, readable by root only.
+resume() {
+  podman container exists "$name" || fail "nothing to resume; run xbee-container start first"
+  running || podman start "$name" >/dev/null
+}
+
+stop() {
+  podman container exists "$name" || return 0
+  podman stop --time 10 "$name" >/dev/null
+}
+
+local_port() { cat "$state/port" 2>/dev/null || fail "the application was never started"; }
+
+check() {
+  local path="${1:-/}" port version="" status=""
+  port="$(local_port)"
+  exec 3<>"/dev/tcp/127.0.0.1/$port" || fail "port $port is closed"
+  printf 'GET %s HTTP/1.0\r\nHost: localhost\r\nUser-Agent: xbee-container\r\n\r\n' "$path" >&3
+  read -r -t 8 version status _ <&3 || true
+  [[ "$version" == HTTP/* && "$status" =~ ^[0-9]{3} ]] || fail "no HTTP answer on port $port"
+  [[ "${status:0:3}" -lt 500 ]] || fail "$path answers with error ${status:0:3}"
+}
+
+case "${1:-}" in
+  build) [[ $# -eq 2 ]] || fail "usage: xbee-container build <folder>"; as_root "$@"; build "$2" ;;
+  start) as_root "$@"; shift; start "$@" ;;
+  resume) as_root "$@"; resume ;;
+  port) local_port ;;
+  check) [[ $# -le 2 ]] || fail "usage: xbee-container check [<path>]"; check "${2:-/}" ;;
+  stop) as_root "$@"; stop ;;
+  logs) as_root "$@"; shift; exec podman logs "$@" "$name" ;;
+  *) fail "usage: xbee-container build|start|resume|port|check|stop|logs" ;;
+esac

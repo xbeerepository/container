@@ -1,0 +1,20 @@
+schema-version: "1.0"
+
+description: |
+  Installs Podman and the xbee-container command, which builds the Dockerfile of
+  an application in the image of the machine, then runs it. See xbee new app.
+
+provision:
+  - pkg:
+      name: [podman, netavark, aardvark-dns, iproute2, ca-certificates]
+      update: true
+      env: DEBIAN_FRONTEND=noninteractive
+  - copy:
+      resource: xbee-container
+      topath: /usr/local/bin/xbee-container
+  # XBee starts the application itself, once its volumes are mounted.
+  - shell: |
+      chmod 0755 /usr/local/bin/xbee-container
+      for unit in podman-restart.service podman-auto-update.timer podman-auto-update.service podman.socket podman.service; do
+        rm -f /etc/systemd/system/*.wants/$unit
+      done
