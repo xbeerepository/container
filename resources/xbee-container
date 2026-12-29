@@ -15,7 +15,8 @@ set -euo pipefail
 
 name=app
 image=localhost/xbee-app:latest
-archive=/opt/xbee-container/image.tar.gz
+image_dir=/opt/xbee-container/image
+buildkit=0.35.2
 state=/var/lib/xbee-container
 
 fail() { echo "xbee-container: $*" >&2; exit 1; }
@@ -30,22 +31,49 @@ as_root() {
   exec sudo ${names:+"--preserve-env=$names"} "$0" "$@"
 }
 
+# BuildKit is the builder of Docker: it knows the same Dockerfile syntax.
+install_buildkit() {
+  local arch sha256
+  case "$(uname -m)" in
+    x86_64) arch=amd64 sha256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67 ;;
+    aarch64) arch=arm64 sha256=57def7822b3159b49843bcce41adde80f5622d0f28352acd5779a082b6ab9eb1 ;;
+    *) fail "unsupported processor: $(uname -m)" ;;
+  esac
+  curl -fsSL --retry 3 -o "$1/buildkit.tar.gz" \
+    "https://github.com/moby/buildkit/releases/download/v$buildkit/buildkit-v$buildkit.linux-$arch.tar.gz"
+  echo "$sha256  $1/buildkit.tar.gz" | sha256sum --check --quiet
+  tar -xzf "$1/buildkit.tar.gz" -C "$1" bin/buildkitd bin/buildctl bin/buildkit-runc
+}
+
 build() {
-  local context="$1" work=/var/tmp driver=overlay
+  local context="$1" work=/var/tmp address daemon status=0
   [[ -f "$context/Dockerfile" ]] || fail "$context has no Dockerfile"
   # Given by XBee when this runs in a container, whose own files cannot hold
-  # the overlay storage: vfs works everywhere, but copies each layer in full.
-  [[ -d /xbee/scratch ]] && work=/xbee/scratch
-  [[ "$(stat -f -c %T "$work")" != overlayfs ]] || driver=vfs
+  # the overlay storage of the build.
+  [[ ! -d /xbee/scratch ]] || work=/xbee/scratch
   work+=/xbee-container
-  local storage=(--storage-driver "$driver" --root "$work/storage" --runroot "$work/run")
-  mkdir -p "$work/tmp" "$(dirname "$archive")" /etc/containers/registries.conf.d
-  # As with Docker, a name without registry comes from Docker Hub.
-  echo 'unqualified-search-registries = ["docker.io"]' > /etc/containers/registries.conf.d/xbee.conf
-  export TMPDIR="$work/tmp"
-  podman "${storage[@]}" build --network host --tag "$image" "$context"
-  podman "${storage[@]}" save --format oci-archive "$image" | gzip -1 > "$archive"
+  address="unix://$work/buildkitd.sock"
+  rm -rf "$image_dir"
+  mkdir -p "$work/tmp" "$(dirname "$image_dir")"
+  install_buildkit "$work"
+  export TMPDIR="$work/tmp" PATH="$work/bin:$PATH"
+  buildkitd --root "$work/root" --addr "$address" --oci-worker-net host --containerd-worker=false \
+    --allow-insecure-entitlement network.host > "$work/buildkitd.log" 2>&1 &
+  daemon=$!
+  for _ in $(seq 150); do
+    ! buildctl --addr "$address" debug workers >/dev/null 2>&1 || break
+    kill -0 "$daemon" 2>/dev/null || break
+    sleep 0.2
+  done
+  # One file per layer, which podman reads without copying the whole image.
+  buildctl --addr "$address" build --progress plain --frontend dockerfile.v0 \
+    --local context="$context" --local dockerfile="$context" \
+    --allow network.host --opt force-network-mode=host \
+    --output "type=oci,tar=false,dest=$image_dir" || status=$?
+  if ! kill "$daemon" 2>/dev/null; then tail -n 20 "$work/buildkitd.log" >&2; fi
+  wait "$daemon" || true
   rm -rf "$work"
+  [[ "$status" -eq 0 ]] || fail "the Dockerfile cannot be built, see above"
 }
 
 running() { [[ "$(podman container inspect --format '{{.State.Running}}' "$name" 2>/dev/null)" == true ]]; }
@@ -78,9 +106,12 @@ start() {
   done
   [[ "$port" =~ ^[0-9]{1,5}$ ]] || fail "invalid or missing --port: '$port'"
 
-  if [[ -f "$archive" ]]; then
-    podman load --quiet --input "$archive"
-    rm "$archive"
+  if [[ -d "$image_dir" ]]; then
+    local id
+    id="$(podman pull --quiet "oci:$image_dir")" ||
+      fail "cannot load the application; free space: $(df -h --output=avail /var | tail -n 1 | tr -d ' ')"
+    podman tag "$id" "$image"
+    rm -r "$image_dir"
   fi
 
   local options=(--env "PORT=$port") variable
@@ -148,7 +179,7 @@ local_port() { cat "$state/port" 2>/dev/null || fail "the application was never 
 check() {
   local path="${1:-/}" port version="" status=""
   port="$(local_port)"
-  exec 3<>"/dev/tcp/127.0.0.1/$port" || fail "port $port is closed"
+  exec 3<>"/dev/tcp/127.0.0.1/$port" || fail "port $port is closed; to see why, on the machine: xbee-container logs --tail 50"
   printf 'GET %s HTTP/1.0\r\nHost: localhost\r\nUser-Agent: xbee-container\r\n\r\n' "$path" >&3
   read -r -t 8 version status _ <&3 || true
   [[ "$version" == HTTP/* && "$status" =~ ^[0-9]{3} ]] || fail "no HTTP answer on port $port"

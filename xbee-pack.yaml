@@ -6,7 +6,7 @@ description: |
 
 provision:
   - pkg:
-      name: [podman, netavark, aardvark-dns, iproute2, ca-certificates]
+      name: [podman, netavark, aardvark-dns, iproute2, ca-certificates, curl]
       update: true
       env: DEBIAN_FRONTEND=noninteractive
   - copy:

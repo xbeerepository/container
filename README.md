@@ -44,6 +44,7 @@ down: xbee-container stop
 
 ## Limites
 
+- La syntaxe des `Dockerfile` est celle de Docker : l'image est construite avec BuildKit.
 - Ubuntu 24.04, un seul conteneur par machine. Il faut XBee 0.1.29 ou plus récent.
 - Les images de base privées ne sont pas prises en charge.
 - Les variables reçues sont enregistrées avec le conteneur, lisibles par `root` seulement.
